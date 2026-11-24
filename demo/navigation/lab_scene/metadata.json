@@ -1,0 +1,25 @@
+{
+  "source": "/home/henryliu/LHY/program/Lab_3D_reconstruction/assets/Lab_scenario_point_cloud.ply",
+  "source_points": 1567424,
+  "gaussians": 492084,
+  "floor_y": -1.467,
+  "rotation": "x,-z,y",
+  "collision_voxels": 5483,
+  "spawn_xy": [
+    0.0,
+    -0.25
+  ],
+  "bounds": [
+    [
+      -5.578250885009766,
+      -7.96427583694458,
+      -0.06473065185546867
+    ],
+    [
+      8.46476936340332,
+      4.335394382476807,
+      4.499953500747681
+    ]
+  ],
+  "limitations": "Untrained RGB splats; approximate voxel collisions; source units assumed meters."
+}

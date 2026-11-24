@@ -1,0 +1,110 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+dist/
+build/
+.eggs/
+*.egg-info/
+
+# uv
+.venv/
+.bootstrap/
+.runtime-cache/
+demo/navigation/lab_scene/point_cloud.ply
+reconstruction/
+reconstruction_video_only/
+reconstruction_video_only_backup.*/
+demo/navigation/lab_video_only_scene/point_cloud.ply
+tools/gsplat_training/
+tools/fused-ssim/
+scene_videos/
+demo/navigation/lab_video_scene/point_cloud.ply
+.uv-cache/
+.python-version
+
+# Notebook artifacts
+.ipynb_checkpoints/
+*.executed.ipynb
+
+# Test and coverage artifacts
+.coverage
+htmlcov/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.pyright/
+
+# IDEs
+.cursor/
+.vscode/
+.idea/
+.kiro/
+
+# macOS archive metadata
+__MACOSX/
+
+# Project outputs
+demo/live_demo/shot/
+demo/live_demo/captures/
+data/navigation*/
+benchmark/outputs/
+
+# Local tool/runtime artifacts
+*.log
+MUJOCO_LOG.TXT
+.DS_Store
+*.bak
+*.backup
+*.old
+*.orig
+*.rej
+*.temp
+*.tmp
+*~
+
+# Model weights and Gaussian/point-cloud assets (restore separately when needed)
+*.pt
+*.pth
+*.ckpt
+*.onnx
+*.safetensors
+*.h5
+*.hdf5
+*.pkl
+*.pickle
+*.ply
+*.pcd
+*.las
+*.laz
+*.engine
+*.tflite
+*.pb
+weights/
+checkpoints/
+
+# Videos, archives, generated captures and local caches
+*.[mM][pP]4
+*.[mM][oO][vV]
+*.[aA][vV][iI]
+*.[mM][kK][vV]
+*.[wW][eE][bB][mM]
+*.m4v
+*.mpeg
+*.mpg
+*.zip
+*.tar
+*.tar.gz
+*.tgz
+*.7z
+*.rar
+/validation/
+/outputs/
+.cache/
+
+# Local credentials
+.env
+.env.*
+!.env.example
+*.pem
+*.key

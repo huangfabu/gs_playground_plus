@@ -1,0 +1,5 @@
+# Install after `uv sync --frozen`; do not replace the locked torch/gsplat stack.
+pycolmap==3.13.0
+opencv-python-headless==4.11.0.86
+open3d==0.19.0
+# fused-ssim is built separately with --no-build-isolation from tools/fused-ssim.

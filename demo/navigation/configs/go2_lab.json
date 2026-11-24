@@ -1,0 +1,16 @@
+{
+  "robot": "go2",
+  "scene": "lab_scene/scene.xml",
+  "scene_gaussians": {
+    "scene": "lab_scene/point_cloud.ply"
+  },
+  "assets_dir": "assets",
+  "robot_gs_dir": "assets/go2",
+  "auto_reset": true,
+  "spawn_position": [
+    0.0,
+    -0.25,
+    0.445
+  ],
+  "prompt": "Navigate in the reconstructed laboratory"
+}

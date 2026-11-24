@@ -1,0 +1,38 @@
+{
+  "robot": "go2",
+  "scene": "lab_video_only_scene/scene.xml",
+  "scene_gaussians": {
+    "scene": "lab_video_only_scene/point_cloud.ply"
+  },
+  "assets_dir": "assets",
+  "robot_gs_dir": "assets/go2",
+  "auto_reset": true,
+  "spawn_position": [
+    -0.3,
+    -0.0,
+    0.445
+  ],
+  "gs_fullscreen": true,
+  "gs_dual_view": true,
+  "render_size": [
+    960,
+    540
+  ],
+  "system_camera_pose": [
+    0.6288946616292037,
+    0.543003060473156,
+    1.989221540506142,
+    0.14524349107480894,
+    0.2656970409454301,
+    0.8381319308593673,
+    0.4537006471311159
+  ],
+  "system_camera_fovy": 34.085940688360246,
+  "follower_camera_position": [
+    -1.5,
+    0,
+    1.2
+  ],
+  "save_dir": "data/navigation_video_only",
+  "prompt": "Navigate the reconstructed scene"
+}
