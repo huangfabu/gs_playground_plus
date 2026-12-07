@@ -18,7 +18,8 @@ reconstruction_video_only_backup.*/
 demo/navigation/lab_video_only_scene/point_cloud.ply
 tools/gsplat_training/
 tools/fused-ssim/
-scene_videos/
+scene_videos/*
+!scene_videos/.gitkeep
 demo/navigation/lab_video_scene/point_cloud.ply
 .uv-cache/
 .python-version
@@ -108,3 +109,9 @@ checkpoints/
 !.env.example
 *.pem
 *.key
+
+# Course collaboration local/temp exclusions
+data/nav_datasets/
+HANDOFF_*.md
+demo/navigation/scenes/lab_smoke3000/
+demo/navigation/configs/go2_lab_smoke3000.json

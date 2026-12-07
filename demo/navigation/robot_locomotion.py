@@ -132,7 +132,8 @@ def apply_initial_qpos(data: SceneData, model, initial_qpos, spawn_position=None
 
 def find_camera_id(model, camera_name: str) -> int | None:
     for idx, camera in enumerate(model.cameras):
-        if camera.name == camera_name or camera.name.endswith(camera_name):
+        name = getattr(camera, "name", None)
+        if name == camera_name or (name is not None and name.endswith(camera_name)):
             return idx
     return None
 

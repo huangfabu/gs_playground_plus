@@ -13,6 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 os.environ['PATH'] = str(ROOT / '.venv/bin') + os.pathsep + os.environ['PATH']
 os.environ.setdefault('TORCH_EXTENSIONS_DIR', str(ROOT / '.runtime-cache/torch_extensions'))
 os.environ.setdefault('MAX_JOBS', '4')
+os.environ.setdefault('TORCH_CUDA_ARCH_LIST', '8.9')
 os.environ.setdefault('XDG_CACHE_HOME', str(ROOT / '.runtime-cache'))
 import cv2
 import numpy as np
@@ -21,6 +22,7 @@ from scipy.spatial import cKDTree
 import torch
 import torch.nn.functional as F
 from fused_ssim import fused_ssim
+import lpips
 from gsplat import rasterization, export_splats
 from gsplat.strategy import MCMCStrategy
 
@@ -76,6 +78,9 @@ def main():
     parser.add_argument('--cap', type=int, default=450000)
     parser.add_argument('--resume', type=Path)
     parser.add_argument('--workspace', type=Path, default=ROOT / 'reconstruction')
+    parser.add_argument('--eval-width', type=int, default=960)
+    parser.add_argument('--eval-only', action='store_true')
+    parser.add_argument('--metrics-out', type=Path)
     args = parser.parse_args()
     torch.manual_seed(42)
     np.random.seed(42)
@@ -143,26 +148,41 @@ def main():
                 sh_degree=degree, packed=True, near_plane=.01, far_plane=1e4)
         return colors, target, info
 
+    lpips_fn = lpips.LPIPS(net='alex').cuda().eval()
+
     @torch.no_grad()
     def evaluate(step):
         scores, images = [], []
         degree = min(step // 1000, 3)
         for index in test:
-            colors, target, _ = render(index, min(960, args.train_width), degree)
+            colors, target, _ = render(index, args.eval_width, degree)
             mse = F.mse_loss(colors, target).item()
             ssim = fused_ssim(colors.permute(0, 3, 1, 2), target.permute(0, 3, 1, 2), padding='valid').item()
-            scores.append(dict(name=records[index]['name'], psnr=float(-10 * np.log10(mse)), ssim=ssim))
+            pred_nchw = colors.clamp(0, 1).permute(0, 3, 1, 2) * 2.0 - 1.0
+            gt_nchw = target.permute(0, 3, 1, 2) * 2.0 - 1.0
+            lpips_val = float(lpips_fn(pred_nchw, gt_nchw).item())
+            scores.append(dict(
+                name=records[index]['name'],
+                psnr=float(-10 * np.log10(mse)),
+                ssim=ssim,
+                lpips=lpips_val,
+            ))
             if index in test[::max(1, len(test) // 6)][:6]:
                 pair = torch.cat([target[0], colors[0].clamp(0, 1)], dim=1)
                 pair = (pair.cpu().numpy() * 255).astype(np.uint8)
                 pair = cv2.resize(pair, (960, 270))
                 images.append(pair)
         report = dict(step=step, num_gaussians=len(splats['means']),
+                      eval_width=args.eval_width,
                       mean_psnr=float(np.mean([x['psnr'] for x in scores])),
                       mean_ssim=float(np.mean([x['ssim'] for x in scores])),
+                      mean_lpips=float(np.mean([x['lpips'] for x in scores])),
                       heldout_views=scores, peak_gpu_gb=torch.cuda.max_memory_allocated() / 1024**3)
-        (out / f'metrics_{step}.json').write_text(json.dumps(report, indent=2))
-        cv2.imwrite(str(out / f'comparison_{step}.jpg'), cv2.cvtColor(np.concatenate(images), cv2.COLOR_RGB2BGR))
+        metrics_path = args.metrics_out if args.metrics_out else (out / f'metrics_{step}.json')
+        metrics_path.parent.mkdir(exist_ok=True, parents=True)
+        metrics_path.write_text(json.dumps(report, indent=2))
+        if not args.eval_only:
+            cv2.imwrite(str(out / f'comparison_{step}.jpg'), cv2.cvtColor(np.concatenate(images), cv2.COLOR_RGB2BGR))
         print('EVAL', json.dumps({k: v for k, v in report.items() if k != 'heldout_views'}), flush=True)
 
     def save(step):
@@ -170,6 +190,13 @@ def main():
                         optimizers={k: o.state_dict() for k, o in optimizers.items()},
                         args=vars(args)), out / f'checkpoint_{step}.pt')
         export_splats(**{k: splats[k].detach() for k in splats}, format='ply', save_to=str(out / f'point_cloud_{step}.ply'))
+
+    if args.eval_only:
+        if not args.resume:
+            raise ValueError('--eval-only requires --resume <checkpoint.pt>')
+        evaluate(start_step)
+        print('EVAL_ONLY_COMPLETE', flush=True)
+        return
 
     (out / 'training_config.json').write_text(json.dumps(dict(steps=args.steps, cap=args.cap,
         train_views=[records[i]['name'] for i in train], heldout_views=[records[i]['name'] for i in test],

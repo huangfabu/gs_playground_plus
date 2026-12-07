@@ -13,6 +13,7 @@ os.environ.setdefault('XDG_CACHE_HOME', str(ROOT / '.runtime-cache'))
 os.environ.setdefault('MPLCONFIGDIR', str(ROOT / '.runtime-cache/matplotlib'))
 os.environ.setdefault('TORCH_EXTENSIONS_DIR', str(ROOT / '.runtime-cache/torch_extensions'))
 os.environ.setdefault('MAX_JOBS', '4')
+os.environ.setdefault('TORCH_CUDA_ARCH_LIST', '8.9')
 sys.path.insert(0, str(ROOT / 'demo/navigation'))
 import numpy as np
 from scipy.spatial.transform import Rotation

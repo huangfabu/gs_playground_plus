@@ -6,6 +6,7 @@ export XDG_CACHE_HOME="$PWD/.runtime-cache"
 export MPLCONFIGDIR="$PWD/.runtime-cache/matplotlib"
 export TORCH_EXTENSIONS_DIR="$PWD/.runtime-cache/torch_extensions"
 export MAX_JOBS="${MAX_JOBS:-4}"
+export TORCH_CUDA_ARCH_LIST="${TORCH_CUDA_ARCH_LIST:-8.9}"
 mkdir -p "$XDG_CACHE_HOME"
 lab_config="${LAB_CONFIG:-configs/go2_lab.json}"
 if [[ -z "${LAB_CONFIG:-}" && -f demo/navigation/configs/go2_lab_video_only.json ]]; then
