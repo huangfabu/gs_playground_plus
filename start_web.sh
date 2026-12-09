@@ -2,6 +2,7 @@
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")"
 
+export LD_LIBRARY_PATH="/usr/local/cuda/lib64:"
 if [[ -f /etc/profile.d/cuda.sh ]]; then
     # shellcheck disable=SC1091
     source /etc/profile.d/cuda.sh

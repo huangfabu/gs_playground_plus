@@ -1,10 +1,14 @@
-"""GPU-accelerated live interactive 3DGS + MotrixSim Go2 simulator via local Web UI.
+"""GPU-accelerated live interactive 3DGS + MotrixSim simulator via local Web UI.
 
-Bypasses WSLg Bevy software-rendering stalls by running MotrixSim physics + gsplat
-3DGS rendering directly on CUDA (~30 FPS) and streaming the live view + keyboard
-controls over localhost HTTP to any Windows browser (Chrome/Edge).
+Supports two live-switchable embodied modes in the reconstructed 3DGS lab scene:
+  - go2 : Unitree Go2 quadruped locomotion & navigation (with --save_data support)
+  - arm : Franka Emika Panda + Robotiq 2F-85 manipulation (Cartesian IK teleop,
+          7-DOF joint/gripper sliders, and 16-episode cup-hanging trajectory replay)
 """
+from __future__ import annotations
+
 import argparse
+import gc
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -24,10 +28,12 @@ os.environ.setdefault("MAX_JOBS", "4")
 os.environ.setdefault("TORCH_CUDA_ARCH_LIST", "8.9")
 
 sys.path.insert(0, str(ROOT / "demo/navigation"))
+sys.path.insert(0, str(ROOT / "tools"))
 
 import cv2
 import numpy as np
 from scipy.spatial.transform import Rotation
+import torch
 from motrixsim import SceneData, msd, step as mstep
 from gaussian_renderer import GSRendererMotrixSim
 from robot_locomotion import (
@@ -48,7 +54,7 @@ HTML_PAGE = """<!DOCTYPE html>
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>GS-Playground Plus · Go2 3DGS 实时交互仿真</title>
+<title>GS-Playground Plus · 3DGS 实时具身仿真（机器狗 / 机械臂）</title>
 <style>
   :root {
     --bg: #0f172a;
@@ -58,6 +64,7 @@ HTML_PAGE = """<!DOCTYPE html>
     --muted: #94a3b8;
     --accent: #38bdf8;
     --green: #22c55e;
+    --amber: #f59e0b;
   }
   * { box-sizing: border-box; }
   body {
@@ -79,7 +86,8 @@ HTML_PAGE = """<!DOCTYPE html>
     gap: 12px;
     flex-wrap: wrap;
   }
-  .title { font-size: 16px; font-weight: 700; display: flex; align-items: center; gap: 10px; }
+  .title-group { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+  .title { font-size: 16px; font-weight: 700; display: flex; align-items: center; gap: 8px; }
   .badge {
     font-size: 12px;
     padding: 2px 8px;
@@ -88,11 +96,32 @@ HTML_PAGE = """<!DOCTYPE html>
     color: var(--accent);
     border: 1px solid rgba(56, 189, 248, 0.35);
   }
+  .mode-tabs {
+    display: inline-flex;
+    background: #0f172a;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 3px;
+    gap: 4px;
+  }
+  .mode-tabs button {
+    border: none;
+    background: transparent;
+    padding: 5px 12px;
+    border-radius: 6px;
+    font-size: 13px;
+    color: var(--muted);
+  }
+  .mode-tabs button.active {
+    background: #0284c7;
+    color: #fff;
+    font-weight: 600;
+  }
   .stats {
     display: flex;
-    gap: 16px;
+    gap: 14px;
     font-family: ui-monospace, Consolas, monospace;
-    font-size: 13px;
+    font-size: 12.5px;
     color: var(--muted);
     flex-wrap: wrap;
   }
@@ -100,12 +129,12 @@ HTML_PAGE = """<!DOCTYPE html>
   main {
     flex: 1;
     display: grid;
-    grid-template-columns: 1fr 290px;
+    grid-template-columns: 1fr 315px;
     gap: 14px;
     padding: 14px 18px;
     align-items: start;
   }
-  @media (max-width: 980px) {
+  @media (max-width: 1020px) {
     main { grid-template-columns: 1fr; }
   }
   .viewport-wrap {
@@ -125,6 +154,18 @@ HTML_PAGE = """<!DOCTYPE html>
     display: block;
     user-select: none;
   }
+  #switching-overlay {
+    position: absolute;
+    inset: 0;
+    background: rgba(2, 6, 23, 0.78);
+    display: none;
+    align-items: center;
+    justify-content: center;
+    font-size: 16px;
+    font-weight: 600;
+    color: var(--accent);
+    backdrop-filter: blur(4px);
+  }
   .sidebar {
     background: var(--panel);
     border: 1px solid var(--border);
@@ -132,23 +173,25 @@ HTML_PAGE = """<!DOCTYPE html>
     padding: 14px;
     display: flex;
     flex-direction: column;
-    gap: 14px;
+    gap: 13px;
+    max-height: calc(100vh - 82px);
+    overflow-y: auto;
   }
   h3 {
     margin: 0 0 8px 0;
-    font-size: 13px;
+    font-size: 12.5px;
     text-transform: uppercase;
     letter-spacing: 0.04em;
     color: var(--accent);
   }
-  .btn-row { display: flex; gap: 6px; flex-wrap: wrap; }
-  button {
+  .btn-row { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+  button, select {
     background: #334155;
     color: var(--text);
     border: 1px solid #475569;
     border-radius: 7px;
     padding: 7px 10px;
-    font-size: 13px;
+    font-size: 12.5px;
     cursor: pointer;
     transition: background 0.12s, border-color 0.12s;
   }
@@ -158,18 +201,29 @@ HTML_PAGE = """<!DOCTYPE html>
     border-color: #38bdf8;
     font-weight: 600;
   }
-  button.danger { background: #7f1d1d; border-color: #ef4444; }
-  button.danger:hover { background: #991b1b; }
+  button.accent-green { background: #15803d; border-color: #22c55e; }
+  button.accent-green:hover { background: #166534; }
+  button.accent-amber { background: #b45309; border-color: #f59e0b; }
   .pad {
     display: grid;
     grid-template-columns: repeat(3, 1fr);
     gap: 6px;
   }
-  .pad button { padding: 12px 6px; font-weight: 600; }
+  .pad button { padding: 10px 5px; font-weight: 600; }
   .pad button.pressed { background: var(--green); border-color: #86efac; color: #052e16; }
+  .slider-list { display: flex; flex-direction: column; gap: 5px; }
+  .slider-row {
+    display: grid;
+    grid-template-columns: 36px 1fr 44px;
+    align-items: center;
+    gap: 6px;
+    font-size: 12px;
+    font-family: ui-monospace, Consolas, monospace;
+  }
+  .slider-row input[type=range] { width: 100%; accent-color: var(--accent); cursor: pointer; }
   .help {
-    font-size: 12.5px;
-    line-height: 1.65;
+    font-size: 12px;
+    line-height: 1.6;
     color: var(--muted);
   }
   kbd {
@@ -178,35 +232,44 @@ HTML_PAGE = """<!DOCTYPE html>
     border-radius: 4px;
     padding: 1px 5px;
     font-family: ui-monospace, Consolas, monospace;
-    font-size: 11.5px;
+    font-size: 11px;
     color: var(--text);
   }
 </style>
 </head>
 <body>
 <header>
-  <div class="title">
-    <span>GS-Playground Plus · Go2 3DGS 实时仿真</span>
-    <span class="badge" id="scene-badge">loading...</span>
+  <div class="title-group">
+    <div class="title">
+      <span>GS-Playground Plus · 3DGS 实时仿真</span>
+      <span class="badge" id="scene-badge">loading...</span>
+    </div>
+    <div class="mode-tabs">
+      <button id="tab-go2" class="active" onclick="switchRobotMode('go2')">🐕 Go2 四足导航</button>
+      <button id="tab-arm" onclick="switchRobotMode('arm')">🦾 Franka 机械臂操作</button>
+    </div>
   </div>
   <div class="stats">
     <span>FPS: <b id="st-fps">--</b></span>
-    <span>位置: <b id="st-pos">--</b></span>
-    <span>指令 [vx,vy,wz]: <b id="st-cmd">0.0, 0.0, 0.0</b></span>
+    <span><span id="st-pos-label">位置</span>: <b id="st-pos">--</b></span>
+    <span><span id="st-cmd-label">指令</span>: <b id="st-cmd">--</b></span>
     <span>状态: <b id="st-msg" style="color:#4ade80">就绪</b></span>
   </div>
 </header>
 <main>
   <div class="viewport-wrap">
     <img id="stream" src="/stream" alt="3DGS Live Stream" />
+    <div id="switching-overlay">正在切换具身形态并加载 3DGS 资产（约 3 秒）...</div>
   </div>
-  <aside class="sidebar">
+
+  <!-- Go2 Sidebar -->
+  <aside class="sidebar" id="panel-go2">
     <div>
       <h3>视角切换（快捷键 1 / 2 / 3）</h3>
       <div class="btn-row">
-        <button id="m-dual" class="active" onclick="setMode('dual')">1 三视角</button>
-        <button id="m-follow" onclick="setMode('follow')">2 跟随视角</button>
-        <button id="m-head" onclick="setMode('head')">3 狗头视角</button>
+        <button id="go2-m-dual" class="active" onclick="setViewMode('dual')">1 三视角</button>
+        <button id="go2-m-follow" onclick="setViewMode('follow')">2 跟随视角</button>
+        <button id="go2-m-head" onclick="setViewMode('head')">3 狗头视角</button>
       </div>
     </div>
     <div>
@@ -231,22 +294,168 @@ HTML_PAGE = """<!DOCTYPE html>
     <div class="help">
       <div><b>机器狗移动：</b><kbd>W</kbd>/<kbd>S</kbd> 或 <kbd>↑</kbd>/<kbd>↓</kbd> 前后，<kbd>A</kbd>/<kbd>D</kbd> 左右转，<kbd>←</kbd>/<kbd>→</kbd> 横移</div>
       <div><b>全局相机漫游：</b><kbd>I</kbd>/<kbd>K</kbd> 前后，<kbd>J</kbd>/<kbd>L</kbd> 左右，<kbd>Q</kbd>/<kbd>E</kbd> 转向，<kbd>U</kbd>/<kbd>O</kbd> 升降，<kbd>B</kbd> 复位</div>
-      <div style="margin-top:6px;color:#38bdf8;">提示：本界面直接读取物理键位，无需切换输入法；按住按键即可连续行走。</div>
+    </div>
+  </aside>
+
+  <!-- Franka Arm Sidebar -->
+  <aside class="sidebar" id="panel-arm" style="display:none">
+    <div>
+      <h3>视角切换（快捷键 1 / 2 / 3）</h3>
+      <div class="btn-row">
+        <button id="arm-m-dual" class="active" onclick="setViewMode('dual')">1 三视角</button>
+        <button id="arm-m-lab" onclick="setViewMode('lab')">2 全景环视</button>
+        <button id="arm-m-wrist" onclick="setViewMode('wrist')">3 腕部相机</button>
+      </div>
+    </div>
+    <div>
+      <h3>全景相机 360° 环视控制（围绕杯架旋转）</h3>
+      <div class="pad">
+        <button data-key="KeyJ">↺ J 左旋</button>
+        <button data-key="KeyI">🔍 I 拉近</button>
+        <button data-key="KeyL">↻ L 右旋</button>
+        <button data-key="KeyU">⬆ U 抬高</button>
+        <button data-key="KeyK">🔎 K 拉远</button>
+        <button data-key="KeyO">⬇ O 压低</button>
+      </div>
+    </div>
+    <div>
+      <h3>机械臂末端实时物理操控（IK）</h3>
+      <div class="pad">
+        <button data-key="KeyQ">⬆ Q 上升</button>
+        <button data-key="KeyW">↑ W 向前</button>
+        <button data-key="KeyE">⬇ E 下降</button>
+        <button data-key="KeyA">← A 向左</button>
+        <button data-key="KeyS">↓ S 向后</button>
+        <button data-key="KeyD">→ D 向右</button>
+        <button data-key="KeyZ">↺ Z 腕左旋</button>
+        <button id="btn-grip" class="accent-green" onclick="sendAction('toggle_gripper')">F 夹爪闭合</button>
+        <button data-key="KeyX">↻ X 腕右旋</button>
+      </div>
+    </div>
+    <div>
+      <h3>挂漱口杯专家轨迹自动演示</h3>
+      <div class="btn-row">
+        <button id="btn-replay" class="accent-amber" onclick="sendAction('toggle_replay')">▶ 播放挂杯演示</button>
+        <select id="sel-ep" onchange="selectEpisode(this.value)"></select>
+      </div>
+      <div class="btn-row" style="margin-top:6px;">
+        <button onclick="sendAction('reset_arm')">Space 重置臂与杯子</button>
+        <button onclick="sendAction('reset_camera')">B 复位全景相机</button>
+      </div>
+    </div>
+    <div>
+      <h3>7 关节 & 夹爪精调滑块</h3>
+      <div class="slider-list" id="joint-sliders"></div>
+    </div>
+    <div class="help">
+      <div><b>末端操控：</b><kbd>W</kbd>/<kbd>S</kbd> 前后，<kbd>A</kbd>/<kbd>D</kbd> 左右，<kbd>Q</kbd>/<kbd>E</kbd> 升降，<kbd>Z</kbd>/<kbd>X</kbd> 旋转，<kbd>F</kbd> 抓/放杯子</div>
+      <div><b>全景相机环视：</b><kbd>J</kbd>/<kbd>L</kbd>（或 <kbd>[</kbd>/<kbd>]</kbd>）左右 360° 旋转，<kbd>I</kbd>/<kbd>K</kbd> 拉近拉远，<kbd>U</kbd>/<kbd>O</kbd> 抬高/压低，<kbd>B</kbd> 复位</div>
+      <div style="margin-top:4px;color:#38bdf8;">提示：演示播放时按任意操控键或拖滑块，立即无缝接管为实时物理操控。</div>
     </div>
   </aside>
 </main>
 <script>
+let currentMode = "go2";
+let switching = false;
+let draggingSlider = false;
 const held = new Set();
 const trackCodes = new Set([
   "KeyW","KeyS","KeyA","KeyD",
   "ArrowUp","ArrowDown","ArrowLeft","ArrowRight",
-  "KeyI","KeyK","KeyJ","KeyL","KeyQ","KeyE","KeyU","KeyO","KeyT","KeyG"
+  "KeyI","KeyK","KeyJ","KeyL","KeyQ","KeyE","KeyU","KeyO","KeyT","KeyG","KeyZ","KeyX",
+  "BracketLeft","BracketRight"
 ]);
 
+const jointLimits = [
+  [-2.89, 2.89], [-1.76, 1.76], [-2.89, 2.89], [-3.07, -0.07],
+  [-2.89, 2.89], [-0.01, 3.75], [-2.89, 2.89]
+];
+
+function initArmControls() {
+  const sel = document.getElementById("sel-ep");
+  sel.innerHTML = "";
+  for (let i = 0; i < 16; i++) {
+    const opt = document.createElement("option");
+    opt.value = i;
+    opt.textContent = "轨迹 #" + i;
+    sel.appendChild(opt);
+  }
+  const box = document.getElementById("joint-sliders");
+  box.innerHTML = "";
+  for (let i = 0; i < 7; i++) {
+    const [lo, hi] = jointLimits[i];
+    const row = document.createElement("div");
+    row.className = "slider-row";
+    row.innerHTML = `<span>J${i+1}</span><input id="sl-j${i}" type="range" min="${lo}" max="${hi}" step="0.01" value="0" /><span id="sv-j${i}">0.00</span>`;
+    const inp = row.querySelector("input");
+    inp.addEventListener("mousedown", () => draggingSlider = true);
+    inp.addEventListener("mouseup", () => draggingSlider = false);
+    inp.addEventListener("input", sendSliders);
+    box.appendChild(row);
+  }
+  const grow = document.createElement("div");
+  grow.className = "slider-row";
+  grow.innerHTML = `<span>夹爪</span><input id="sl-grip" type="range" min="0" max="0.82" step="0.01" value="0" /><span id="sv-grip">0.00</span>`;
+  const ginp = grow.querySelector("input");
+  ginp.addEventListener("mousedown", () => draggingSlider = true);
+  ginp.addEventListener("mouseup", () => draggingSlider = false);
+  ginp.addEventListener("input", sendSliders);
+  box.appendChild(grow);
+}
+initArmControls();
+
+function sendSliders() {
+  const joints = [];
+  for (let i = 0; i < 7; i++) {
+    const v = parseFloat(document.getElementById("sl-j" + i).value);
+    document.getElementById("sv-j" + i).textContent = v.toFixed(2);
+    joints.push(v);
+  }
+  const grip = parseFloat(document.getElementById("sl-grip").value);
+  document.getElementById("sv-grip").textContent = grip.toFixed(2);
+  fetch("/api/arm_joints", {
+    method: "POST",
+    headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({joints, gripper: grip})
+  }).catch(() => {});
+}
+
+function applyModeUI(mode) {
+  currentMode = mode;
+  document.getElementById("tab-go2").classList.toggle("active", mode === "go2");
+  document.getElementById("tab-arm").classList.toggle("active", mode === "arm");
+  document.getElementById("panel-go2").style.display = mode === "go2" ? "flex" : "none";
+  document.getElementById("panel-arm").style.display = mode === "arm" ? "flex" : "none";
+  document.getElementById("st-pos-label").textContent = mode === "go2" ? "狗位置" : "末端XYZ";
+  document.getElementById("st-cmd-label").textContent = mode === "go2" ? "速度[vx,vy,wz]" : "夹爪";
+}
+
+function switchRobotMode(mode) {
+  if (switching || mode === currentMode) return;
+  switching = true;
+  held.clear();
+  document.getElementById("switching-overlay").style.display = "flex";
+  fetch("/api/switch_mode", {
+    method: "POST",
+    headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({mode})
+  }).then(r => r.json()).then(res => {
+    applyModeUI(res.mode);
+    // Reset view mode active pills to dual
+    setViewMode("dual");
+    // Reconnect MJPEG stream cleanly
+    document.getElementById("stream").src = "/stream?t=" + Date.now();
+  }).catch(() => {}).finally(() => {
+    switching = false;
+    document.getElementById("switching-overlay").style.display = "none";
+  });
+}
+
 function syncKeys() {
-  document.querySelectorAll(".pad button").forEach(btn => {
+  document.querySelectorAll(".pad button[data-key]").forEach(btn => {
     const k = btn.dataset.key;
-    const active = held.has(k) || (k === "KeyW" && held.has("ArrowUp")) || (k === "KeyS" && held.has("ArrowDown"));
+    const active = held.has(k) || (k === "KeyW" && held.has("ArrowUp")) || (k === "KeyS" && held.has("ArrowDown"))
+      || (currentMode === "arm" && ((k === "KeyA" && held.has("ArrowLeft")) || (k === "KeyD" && held.has("ArrowRight"))));
     btn.classList.toggle("pressed", active);
   });
   fetch("/api/keys", {
@@ -256,28 +465,42 @@ function syncKeys() {
   }).catch(() => {});
 }
 
-function sendAction(action) {
+function sendAction(action, extra) {
   fetch("/api/action", {
     method: "POST",
     headers: {"Content-Type": "application/json"},
-    body: JSON.stringify({action})
+    body: JSON.stringify(Object.assign({action}, extra || {}))
   }).catch(() => {});
 }
 
-function setMode(mode) {
-  ["dual", "follow", "head"].forEach(m => {
-    document.getElementById("m-" + m).classList.toggle("active", m === mode);
-  });
+function selectEpisode(ep) {
+  sendAction("select_episode", {episode: parseInt(ep, 10)});
+}
+
+function setViewMode(mode) {
+  if (currentMode === "go2") {
+    ["dual", "follow", "head"].forEach(m => {
+      const el = document.getElementById("go2-m-" + m);
+      if (el) el.classList.toggle("active", m === mode);
+    });
+  } else {
+    ["dual", "lab", "wrist"].forEach(m => {
+      const el = document.getElementById("arm-m-" + m);
+      if (el) el.classList.toggle("active", m === mode);
+    });
+  }
   sendAction("mode_" + mode);
 }
 
 window.addEventListener("keydown", e => {
-  if (e.code === "Digit1") { setMode("dual"); return; }
-  if (e.code === "Digit2") { setMode("follow"); return; }
-  if (e.code === "Digit3") { setMode("head"); return; }
-  if (e.code === "Space") { e.preventDefault(); sendAction("reset_robot"); return; }
+  if (e.target && (e.target.tagName === "INPUT" || e.target.tagName === "SELECT")) return;
+  if (e.code === "Digit1") { setViewMode("dual"); return; }
+  if (e.code === "Digit2") { setViewMode(currentMode === "go2" ? "follow" : "lab"); return; }
+  if (e.code === "Digit3") { setViewMode(currentMode === "go2" ? "head" : "wrist"); return; }
+  if (e.code === "Space") { e.preventDefault(); sendAction(currentMode === "go2" ? "reset_robot" : "reset_arm"); return; }
   if (e.code === "KeyB") { sendAction("reset_camera"); return; }
-  if (e.code === "KeyR") { sendAction("save_episode"); return; }
+  if (e.code === "KeyR" && currentMode === "go2") { sendAction("save_episode"); return; }
+  if (e.code === "KeyF" && currentMode === "arm") { sendAction("toggle_gripper"); return; }
   if (trackCodes.has(e.code)) {
     e.preventDefault();
     if (!held.has(e.code)) {
@@ -288,9 +511,7 @@ window.addEventListener("keydown", e => {
 });
 
 window.addEventListener("keyup", e => {
-  if (held.delete(e.code)) {
-    syncKeys();
-  }
+  if (held.delete(e.code)) syncKeys();
 });
 
 window.addEventListener("blur", () => {
@@ -300,7 +521,7 @@ window.addEventListener("blur", () => {
   }
 });
 
-document.querySelectorAll(".pad button").forEach(btn => {
+document.querySelectorAll(".pad button[data-key]").forEach(btn => {
   const code = btn.dataset.key;
   const down = e => { e.preventDefault(); held.add(code); syncKeys(); };
   const up = e => { e.preventDefault(); held.delete(code); syncKeys(); };
@@ -312,13 +533,30 @@ document.querySelectorAll(".pad button").forEach(btn => {
 });
 
 setInterval(() => {
+  if (switching) return;
   fetch("/api/status").then(r => r.json()).then(s => {
+    if (s.mode && s.mode !== currentMode) applyModeUI(s.mode);
     document.getElementById("scene-badge").textContent = s.scene;
     document.getElementById("st-fps").textContent = s.fps.toFixed(1);
     document.getElementById("st-pos").textContent = s.pos.map(v => v.toFixed(2)).join(", ");
-    document.getElementById("st-cmd").textContent = s.cmd.map(v => v.toFixed(1)).join(", ");
     document.getElementById("st-msg").textContent = s.message;
-    if (s.save_data) document.getElementById("btn-save").style.display = "inline-block";
+    if (s.mode === "go2") {
+      document.getElementById("st-cmd").textContent = s.cmd.map(v => v.toFixed(1)).join(", ");
+      if (s.save_data) document.getElementById("btn-save").style.display = "inline-block";
+    } else if (s.mode === "arm") {
+      const g = s.gripper || 0;
+      document.getElementById("st-cmd").textContent = g > 0.4 ? `闭合 (${g.toFixed(2)})` : `张开 (${g.toFixed(2)})`;
+      document.getElementById("btn-grip").textContent = g > 0.4 ? "F 松开夹爪" : "F 闭合抓取";
+      document.getElementById("btn-replay").textContent = s.replay_playing ? "⏸ 暂停演示" : "▶ 播放挂杯演示";
+      if (!draggingSlider && s.joints && s.joints.length === 7) {
+        for (let i = 0; i < 7; i++) {
+          document.getElementById("sl-j" + i).value = s.joints[i];
+          document.getElementById("sv-j" + i).textContent = s.joints[i].toFixed(2);
+        }
+        document.getElementById("sl-grip").value = g;
+        document.getElementById("sv-grip").textContent = g.toFixed(2);
+      }
+    }
   }).catch(() => {});
 }, 250);
 </script>
@@ -330,9 +568,9 @@ setInterval(() => {
 class SimEngine:
     def __init__(self, args):
         self.args = args
+        self.mode = "go2"
         self.config_name = args.config
         self.config = load_config(args.config)
-        nav = ROOT / "demo/navigation"
         scene = msd.from_file(str(resolve_demo_path(self.config["scene"])))
         scene.attach(msd.from_file(str(Go2Robot.mjcf_path)))
         self.model = scene.build()
@@ -347,10 +585,10 @@ class SimEngine:
         rgs, rlinks = collect_robot_gaussians("go2", self.model, robot_gs_dir)
         gaussians.update(rgs)
 
-        print(f"Loading 3DGS assets ({len(gaussians)} parts)...", flush=True)
+        print(f"Loading Go2 3DGS assets ({len(gaussians)} parts)...", flush=True)
         self.gs = GSRendererMotrixSim(gaussians, self.model)
         apply_gaussian_links(self.gs, self.model, rlinks)
-        print("3DGS renderer ready.", flush=True)
+        print("Go2 3DGS renderer ready.", flush=True)
 
         self.head_id = find_camera_id(self.model, "head_camera")
         if self.head_id is None and len(self.model.cameras) > 0:
@@ -389,7 +627,6 @@ class SimEngine:
             self.data_collector.start_episode()
             self.message = f"采数中 → {save_dir}"
 
-        # Settle robot standing for 0.6s so it starts balanced
         for i in range(300):
             if i % self.n_ctrl == 0:
                 self.policy.step(self.data, np.zeros(3, dtype=np.float32))
@@ -407,7 +644,7 @@ class SimEngine:
             self.system_camera.pose = self.default_cam_pose.copy()
             self.message = "全局相机已复位"
 
-    def handle_action(self, action: str):
+    def handle_action(self, action: str, payload: dict | None = None):
         if action == "reset_robot":
             self.reset_robot()
         elif action == "reset_camera":
@@ -585,6 +822,7 @@ class SimEngine:
             cmd = self.command.tolist()
             msg = self.message
         return {
+            "mode": "go2",
             "scene": Path(self.config_name).stem,
             "fps": float(self.fps),
             "pos": pos,
@@ -593,38 +831,108 @@ class SimEngine:
             "save_data": self.data_collector is not None,
         }
 
+    def cleanup(self):
+        self.running = False
+        if self.data_collector is not None:
+            self.data_collector.cleanup()
 
-def make_handler(engine: SimEngine):
+
+class EngineManager:
+    """Manages active simulation engine (Go2 or Franka Arm) with clean GPU handoff."""
+
+    def __init__(self, args):
+        self.args = args
+        self.switch_lock = threading.Lock()
+        self.engine = None
+        self.thread = None
+        self.switch_to(args.mode)
+
+    def _stop_current(self):
+        if self.engine is not None:
+            self.engine.cleanup()
+            with self.engine.frame_event:
+                self.engine.frame_event.notify_all()
+        if self.thread is not None and self.thread.is_alive():
+            self.thread.join(timeout=3.0)
+        self.engine = None
+        self.thread = None
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+    def switch_to(self, mode: str) -> str:
+        mode = "arm" if mode == "arm" else "go2"
+        with self.switch_lock:
+            if self.engine is not None and self.engine.mode == mode:
+                return mode
+            self._stop_current()
+            if mode == "arm":
+                from arm_sim_engine import ArmSimEngine
+                eng = ArmSimEngine(self.args)
+            else:
+                eng = SimEngine(self.args)
+            self.engine = eng
+            self.thread = threading.Thread(target=eng.loop, daemon=True)
+            self.thread.start()
+            return mode
+
+    def shutdown(self):
+        with self.switch_lock:
+            self._stop_current()
+
+
+def make_handler(manager: EngineManager):
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, fmt, *args):
             return
 
         def do_GET(self):
-            if self.path in ("/", "/index.html"):
+            path = self.path.split("?", 1)[0]
+            if path in ("/", "/index.html"):
                 body = HTML_PAGE.encode("utf-8")
                 self.send_response(HTTPStatus.OK)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
-            elif self.path == "/api/status":
-                body = json.dumps(engine.status()).encode("utf-8")
+            elif path == "/api/status":
+                eng = manager.engine
+                data = eng.status() if eng is not None else {"mode": "loading", "scene": "switching...", "fps": 0.0, "pos": [0, 0, 0], "cmd": [0, 0, 0], "message": "切换中"}
+                body = json.dumps(data).encode("utf-8")
                 self.send_response(HTTPStatus.OK)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
-            elif self.path == "/stream":
+            elif path == "/snapshot.jpg":
+                eng = manager.engine
+                frame = eng.latest_jpeg if eng is not None else None
+                if frame is None:
+                    self.send_error(HTTPStatus.SERVICE_UNAVAILABLE)
+                    return
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "image/jpeg")
+                self.send_header("Content-Length", str(len(frame)))
+                self.end_headers()
+                self.wfile.write(frame)
+            elif path == "/stream":
                 self.send_response(HTTPStatus.OK)
                 self.send_header("Cache-Control", "no-cache, private")
                 self.send_header("Pragma", "no-cache")
                 self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
                 self.end_headers()
                 try:
-                    while engine.running:
-                        with engine.frame_event:
-                            engine.frame_event.wait(timeout=1.0)
-                            frame = engine.latest_jpeg
+                    while True:
+                        eng = manager.engine
+                        if eng is None:
+                            time.sleep(0.1)
+                            continue
+                        if not eng.running:
+                            time.sleep(0.05)
+                            continue
+                        with eng.frame_event:
+                            eng.frame_event.wait(timeout=0.5)
+                            frame = eng.latest_jpeg
                         if frame is None:
                             continue
                         self.wfile.write(b"--frame\r\nContent-Type: image/jpeg\r\n")
@@ -639,11 +947,24 @@ def make_handler(engine: SimEngine):
         def do_POST(self):
             length = int(self.headers.get("Content-Length", "0"))
             payload = json.loads(self.rfile.read(length) or b"{}")
-            if self.path == "/api/keys":
-                with engine.lock:
-                    engine.keys = set(payload.get("keys", []))
-            elif self.path == "/api/action":
-                engine.handle_action(str(payload.get("action", "")))
+            if self.path == "/api/switch_mode":
+                new_mode = manager.switch_to(str(payload.get("mode", "go2")))
+                body = json.dumps({"mode": new_mode}).encode("utf-8")
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            eng = manager.engine
+            if eng is not None:
+                if self.path == "/api/keys":
+                    with eng.lock:
+                        eng.keys = set(payload.get("keys", []))
+                elif self.path == "/api/action":
+                    eng.handle_action(str(payload.get("action", "")), payload)
+                elif self.path == "/api/arm_joints" and hasattr(eng, "set_joints"):
+                    eng.set_joints(payload.get("joints"), payload.get("gripper"))
             self.send_response(HTTPStatus.NO_CONTENT)
             self.end_headers()
 
@@ -653,6 +974,7 @@ def make_handler(engine: SimEngine):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--config", default=os.environ.get("LAB_CONFIG", "configs/go2_lab_b0.json"))
+    parser.add_argument("--mode", choices=["go2", "arm"], default="go2")
     parser.add_argument("--host", default="0.0.0.0")
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--width", type=int, default=None)
@@ -662,20 +984,15 @@ def main():
     parser.add_argument("--prompt", type=str, default="Navigate the reconstructed scene")
     args = parser.parse_args()
 
-    engine = SimEngine(args)
-    sim_thread = threading.Thread(target=engine.loop, daemon=True)
-    sim_thread.start()
-
-    server = ThreadingHTTPServer((args.host, args.port), make_handler(engine))
+    manager = EngineManager(args)
+    server = ThreadingHTTPServer((args.host, args.port), make_handler(manager))
     print(f"WEB_SIM_READY http://127.0.0.1:{args.port}", flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
-        engine.running = False
-        if engine.data_collector is not None:
-            engine.data_collector.cleanup()
+        manager.shutdown()
         server.server_close()
 
 
