@@ -112,6 +112,8 @@ checkpoints/
 
 # Course collaboration local/temp exclusions
 data/nav_datasets/
+data/arm_datasets/
+eval_results/
 HANDOFF_*.md
 demo/navigation/scenes/lab_smoke3000/
 demo/navigation/configs/go2_lab_smoke3000.json
