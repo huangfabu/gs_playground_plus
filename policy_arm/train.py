@@ -17,6 +17,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 import torch
+import torch.nn.functional as F
 from torch.utils.data import DataLoader
 
 from policy_arm.dataset import (
@@ -56,16 +57,25 @@ def gpu_preprocess_rgb_batch(
     mean: torch.Tensor,
     std: torch.Tensor,
     augment: bool = False,
+    random_shift_px: int = 0,
 ) -> torch.Tensor:
     """Vectorized GPU preprocessing: (B, H, W, 3) uint8 -> (B, 3, H, W) normalized float32.
 
-    Applies mild brightness/contrast/saturation jitter when augment=True.
+    Applies mild brightness/contrast/saturation jitter and optional random shift crop.
     Horizontal flipping is strictly forbidden.
     """
     x = imgs_nhwc_uint8.permute(0, 3, 1, 2).to(dtype=torch.float32).mul_(1.0 / 255.0)
     if augment:
-        b = x.shape[0]
+        b, _, h, w = x.shape
         dev = x.device
+        if random_shift_px > 0:
+            p = int(random_shift_px)
+            x_pad = F.pad(x, (p, p, p, p), mode="replicate")
+            dy = torch.randint(0, 2 * p + 1, (b,), device=dev)
+            dx = torch.randint(0, 2 * p + 1, (b,), device=dev)
+            # Fast batch crop using per-sample offsets
+            cropped = [x_pad[i, :, dy[i] : dy[i] + h, dx[i] : dx[i] + w] for i in range(b)]
+            x = torch.stack(cropped, dim=0)
         # Brightness in [0.88, 1.12]
         bf = 1.0 + (torch.rand((b, 1, 1, 1), device=dev) * 2.0 - 1.0) * 0.12
         x = x * bf
@@ -249,6 +259,11 @@ def main() -> None:
     parser.add_argument("--share_backbone", type=_str2bool, default=True)
     parser.add_argument("--no_pretrained", action="store_true")
     parser.add_argument("--no_amp", action="store_true")
+    parser.add_argument("--use_ee_pose", action="store_true", help="Concatenate 7-D FK ee_pose to state (8 -> 15)")
+    parser.add_argument("--spatial_stride", type=int, choices=[16, 32], default=32)
+    parser.add_argument("--gripper_loss_weight", type=float, default=1.0)
+    parser.add_argument("--random_shift_px", type=int, default=0)
+    parser.add_argument("--state_noise_std", type=float, default=0.0)
     parser.add_argument("--init_ckpt", type=str, default="")
     parser.add_argument("--resume", type=str, default="")
     args = parser.parse_args()
@@ -279,13 +294,13 @@ def main() -> None:
     else:
         train_eps, val_eps = split_episodes(all_eps, val_ratio=args.val_ratio, seed=args.seed)
         save_split(split_path, train_eps, val_eps, seed=args.seed, val_ratio=args.val_ratio)
-        norm_stats = compute_norm_stats(data_dir, train_eps)
+        norm_stats = compute_norm_stats(data_dir, train_eps, use_ee_pose=args.use_ee_pose)
         save_norm_stats(stats_path, norm_stats)
 
     assert set(train_eps).isdisjoint(set(val_eps)), "Episode overlap between train and val!"
 
     model_config = {
-        "state_dim": 8,
+        "state_dim": 15 if args.use_ee_pose else 8,
         "action_dim": 8,
         "chunk_size": int(args.chunk_size),
         "d_model": int(args.d_model),
@@ -298,6 +313,7 @@ def main() -> None:
         "dropout": float(args.dropout),
         "pretrained_backbone": not bool(args.no_pretrained),
         "share_backbone": bool(args.share_backbone),
+        "spatial_stride": int(args.spatial_stride),
     }
 
     run_config = {
@@ -313,6 +329,10 @@ def main() -> None:
         "backbone_lr": float(args.backbone_lr),
         "weight_decay": float(args.weight_decay),
         "kl_weight": float(args.kl_weight),
+        "gripper_loss_weight": float(args.gripper_loss_weight),
+        "random_shift_px": int(args.random_shift_px),
+        "state_noise_std": float(args.state_noise_std),
+        "use_ee_pose": bool(args.use_ee_pose),
         "grad_clip": float(args.grad_clip),
         "val_ratio": float(args.val_ratio),
         "seed": int(args.seed),
@@ -342,6 +362,7 @@ def main() -> None:
         augment=False,
         preload_videos=args.preload_videos,
         return_uint8=True,
+        use_ee_pose=args.use_ee_pose,
     )
     val_ds = ArmACTDataset(
         data_dir=data_dir,
@@ -351,6 +372,7 @@ def main() -> None:
         augment=False,
         preload_videos=args.preload_videos,
         return_uint8=True,
+        use_ee_pose=args.use_ee_pose,
     )
     print(
         f"[data] loaded train={len(train_ds)} steps, val={len(val_ds)} steps in {time.time() - t_load:.1f}s",
@@ -433,19 +455,37 @@ def main() -> None:
 
         for batch in train_loader:
             front = gpu_preprocess_rgb_batch(
-                batch["front_rgb"].to(device, non_blocking=True), img_mean_t, img_std_t, augment=True
+                batch["front_rgb"].to(device, non_blocking=True),
+                img_mean_t,
+                img_std_t,
+                augment=True,
+                random_shift_px=args.random_shift_px,
             )
             wrist = gpu_preprocess_rgb_batch(
-                batch["wrist_rgb"].to(device, non_blocking=True), img_mean_t, img_std_t, augment=True
+                batch["wrist_rgb"].to(device, non_blocking=True),
+                img_mean_t,
+                img_std_t,
+                augment=True,
+                random_shift_px=args.random_shift_px,
             )
             state = batch["state"].to(device, non_blocking=True)
+            if args.state_noise_std > 0.0:
+                state = state + torch.randn_like(state) * float(args.state_noise_std)
             actions = batch["action_chunk"].to(device, non_blocking=True)
             is_pad = batch["is_pad"].to(device, non_blocking=True)
 
             optimizer.zero_grad(set_to_none=True)
             with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
                 pred, mu, logvar = model(front, wrist, state, actions=actions, is_pad=is_pad)
-                losses = compute_act_loss(pred, actions, is_pad, mu, logvar, kl_weight=args.kl_weight)
+                losses = compute_act_loss(
+                    pred,
+                    actions,
+                    is_pad,
+                    mu,
+                    logvar,
+                    kl_weight=args.kl_weight,
+                    gripper_loss_weight=args.gripper_loss_weight,
+                )
 
             if use_scaler:
                 scaler.scale(losses["total"]).backward()
@@ -507,6 +547,7 @@ def main() -> None:
                     "model_state_dict": model.state_dict(),
                     "model_config": model_config,
                     "norm_stats": norm_stats,
+                    "use_ee_pose": bool(args.use_ee_pose),
                     "val_l1": rec["val_l1"],
                     "val_joint_mae_rad": rec["val_joint_mae_rad"],
                     "val_gripper_mae": rec["val_gripper_mae"],

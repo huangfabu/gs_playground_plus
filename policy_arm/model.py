@@ -54,12 +54,29 @@ def build_2d_sincos_pos_embed(h: int, w: int, d_model: int, device: torch.device
 
 
 class ResNet18SpatialEncoder(nn.Module):
-    """Pretrained ResNet18 truncated at layer4 to preserve 2-D spatial geometry."""
+    """Pretrained ResNet18 truncated at layer4 to preserve 2-D spatial geometry.
 
-    def __init__(self, d_model: int = 256, pretrained: bool = True):
+    spatial_stride=32 -> (B, d_model, 8, 10)  (80 tokens for 240x320)
+    spatial_stride=16 -> (B, d_model, 15, 20) (300 tokens for 240x320, dilated layer4)
+    """
+
+    def __init__(self, d_model: int = 256, pretrained: bool = True, spatial_stride: int = 32):
         super().__init__()
+        if spatial_stride not in {16, 32}:
+            raise ValueError(f"Unsupported spatial_stride={spatial_stride}; expected 16 or 32")
         weights = models.ResNet18_Weights.DEFAULT if pretrained else None
         backbone = models.resnet18(weights=weights)
+        if spatial_stride == 16:
+            # Remove final 2x downsample in layer4 while preserving all pretrained weights & receptive field
+            backbone.layer4[0].conv1.stride = (1, 1)
+            if backbone.layer4[0].downsample is not None:
+                backbone.layer4[0].downsample[0].stride = (1, 1)
+            backbone.layer4[0].conv2.dilation = (2, 2)
+            backbone.layer4[0].conv2.padding = (2, 2)
+            backbone.layer4[1].conv1.dilation = (2, 2)
+            backbone.layer4[1].conv1.padding = (2, 2)
+            backbone.layer4[1].conv2.dilation = (2, 2)
+            backbone.layer4[1].conv2.padding = (2, 2)
         self.stem_and_blocks = nn.Sequential(
             backbone.conv1,
             backbone.bn1,
@@ -98,6 +115,7 @@ class ACTPolicy(nn.Module):
         dropout: float = 0.1,
         pretrained_backbone: bool = True,
         share_backbone: bool = True,
+        spatial_stride: int = 32,
     ):
         super().__init__()
         self.state_dim = int(state_dim)
@@ -106,13 +124,18 @@ class ACTPolicy(nn.Module):
         self.d_model = int(d_model)
         self.latent_dim = int(latent_dim)
         self.share_backbone = bool(share_backbone)
+        self.spatial_stride = int(spatial_stride)
 
         # 1. Visual spatial encoders
-        self.front_encoder = ResNet18SpatialEncoder(d_model=d_model, pretrained=pretrained_backbone)
+        self.front_encoder = ResNet18SpatialEncoder(
+            d_model=d_model, pretrained=pretrained_backbone, spatial_stride=self.spatial_stride
+        )
         self.wrist_encoder = (
             self.front_encoder
             if self.share_backbone
-            else ResNet18SpatialEncoder(d_model=d_model, pretrained=pretrained_backbone)
+            else ResNet18SpatialEncoder(
+                d_model=d_model, pretrained=pretrained_backbone, spatial_stride=self.spatial_stride
+            )
         )
         # Learnable camera view embeddings (0: front, 1: wrist)
         self.camera_embed = nn.Parameter(torch.randn(2, 1, d_model) * 0.02)
@@ -292,11 +315,14 @@ def compute_act_loss(
     mu: torch.Tensor | None,
     logvar: torch.Tensor | None,
     kl_weight: float = 10.0,
+    gripper_loss_weight: float = 1.0,
 ) -> dict[str, torch.Tensor]:
-    """Compute Masked L1 + beta * KL loss."""
+    """Compute Masked L1 (with optional gripper emphasis) + beta * KL loss."""
     valid = (~is_pad.to(torch.bool)).unsqueeze(-1).to(pred_actions.dtype)  # (B, K, 1)
-    abs_err = (pred_actions - target_actions).abs() * valid
-    denom = (valid.sum() * pred_actions.shape[-1]).clamp_min(1.0)
+    dim_weights = torch.ones(pred_actions.shape[-1], dtype=pred_actions.dtype, device=pred_actions.device)
+    dim_weights[-1] = float(gripper_loss_weight)
+    abs_err = (pred_actions - target_actions).abs() * dim_weights.view(1, 1, -1) * valid
+    denom = (valid.sum() * dim_weights.sum()).clamp_min(1.0)
     l1_loss = abs_err.sum() / denom
 
     if mu is not None and logvar is not None:

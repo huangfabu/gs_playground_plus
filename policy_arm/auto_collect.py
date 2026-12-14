@@ -53,17 +53,20 @@ def wrap_angle(a: float) -> float:
 class HangCupExpert:
     """7-stage closed-loop state machine using privileged cup/hook poses."""
 
-    def __init__(self, env: ArmSimEnv):
+    def __init__(self, env: ArmSimEnv, pre_hang_jitter_m: float = 0.0, crisp_release: bool = False):
         self.env = env
+        self.pre_hang_jitter_m = float(pre_hang_jitter_m)
+        self.crisp_release = bool(crisp_release)
         self.phase = "pre_grasp"
         self.phase_steps = 0
         self.grasp_yaw = np.deg2rad(90.0)
         self.grasp_xy = np.zeros(2, dtype=np.float64)
         self.grasp_z = 1.105
         self.ee_minus_cup = np.array([-0.014, -0.024, 0.170], dtype=np.float64)
+        self.pre_hang_ee = PRE_HANG_EE_XYZ.copy()
         self.at_hook_ee = AT_HOOK_EE_NOMINAL.copy()
 
-    def reset(self) -> None:
+    def reset(self, rng: np.random.Generator | None = None) -> None:
         self.phase = "pre_grasp"
         self.phase_steps = 0
         gs = self.env.get_grasp_site_pose()
@@ -72,6 +75,14 @@ class HangCupExpert:
         self.grasp_yaw = wrap_angle(cup_yaw + np.pi)
         self.grasp_xy = gs[:2].copy()
         self.grasp_z = float(gs[2]) + GRASP_Z_OFFSET
+        self.pre_hang_ee = PRE_HANG_EE_XYZ.copy()
+        if self.pre_hang_jitter_m > 0.0 and rng is not None:
+            j = self.pre_hang_jitter_m
+            delta = np.array(
+                [rng.uniform(-j, j), rng.uniform(-j, j), rng.uniform(-0.6 * j, 0.6 * j)],
+                dtype=np.float64,
+            )
+            self.pre_hang_ee = PRE_HANG_EE_XYZ + delta
         self.at_hook_ee = AT_HOOK_EE_NOMINAL.copy()
 
     def _ee_dist_and_yaw_err(self, target_xyz: np.ndarray, target_yaw: float) -> tuple[float, float]:
@@ -126,7 +137,7 @@ class HangCupExpert:
             return np.r_[q_next, 0.80], phase, False
 
         if phase == "pre_hang":
-            target_xyz = PRE_HANG_EE_XYZ.copy()
+            target_xyz = self.pre_hang_ee.copy()
             q_next = self.env.solve_ik_step(target_xyz, target_yaw=HANG_YAW_RAD, max_step_xyz=0.008, max_step_yaw=0.06)
             dist, yaw_err = self._ee_dist_and_yaw_err(target_xyz, HANG_YAW_RAD)
             if (dist < 0.008 and yaw_err < 0.04) or self.phase_steps >= 75:
@@ -134,10 +145,14 @@ class HangCupExpert:
                 ee_now = self.env.get_robot_state()["ee_pose"][:3]
                 cup_now = self.env.get_cup_pose()[:3]
                 self.ee_minus_cup = ee_now - cup_now
-                # Compute closed-loop compensated EE target so cup hits AT_HOOK_CUP_XYZ cleanly
-                comp_ee = AT_HOOK_CUP_XYZ + self.ee_minus_cup
+                # In crisp_release mode, add +8mm deeper Y insertion to avoid peg-tip slipping (100% non-drop sweet spot)
+                depth_boost = np.array([0.0, 0.008, 0.0], dtype=np.float64) if self.crisp_release else np.zeros(3)
+                target_cup = AT_HOOK_CUP_XYZ + depth_boost
+                nominal_ee = AT_HOOK_EE_NOMINAL + depth_boost
+                # Compute closed-loop compensated EE target so cup hits target_cup cleanly
+                comp_ee = target_cup + self.ee_minus_cup
                 # Clamp compensation within ±2.5cm of nominal to stay collision-safe
-                comp_ee = np.clip(comp_ee, AT_HOOK_EE_NOMINAL - 0.025, AT_HOOK_EE_NOMINAL + 0.025)
+                comp_ee = np.clip(comp_ee, nominal_ee - 0.025, nominal_ee + 0.025)
                 self.at_hook_ee = comp_ee
                 self.phase = "insert_hook"
                 self.phase_steps = 0
@@ -147,7 +162,9 @@ class HangCupExpert:
             target_xyz = self.at_hook_ee.copy()
             q_next = self.env.solve_ik_step(target_xyz, target_yaw=HANG_YAW_RAD, max_step_xyz=0.0045, max_step_yaw=0.03)
             dist, _ = self._ee_dist_and_yaw_err(target_xyz, HANG_YAW_RAD)
-            if dist < 0.006 or self.phase_steps >= 45:
+            done_dist = 0.012 if self.crisp_release else 0.006
+            max_insert_steps = 22 if self.crisp_release else 45
+            if dist < done_dist or self.phase_steps >= max_insert_steps:
                 self.phase = "release"
                 self.phase_steps = 0
             return np.r_[q_next, 0.80], phase, False
@@ -155,7 +172,8 @@ class HangCupExpert:
         if phase == "release":
             target_xyz = self.at_hook_ee.copy()
             q_next = self.env.solve_ik_step(target_xyz, target_yaw=HANG_YAW_RAD, max_step_xyz=0.002, max_step_yaw=0.02)
-            if self.phase_steps >= 16:
+            rel_steps = 12 if self.crisp_release else 16
+            if self.phase_steps >= rel_steps:
                 self.phase = "retreat"
                 self.phase_steps = 0
             return np.r_[q_next, 0.0], phase, False
@@ -184,9 +202,10 @@ def collect_one_episode(
     cup_xy: tuple[float, float],
     record: bool,
     max_steps: int = 420,
+    rng: np.random.Generator | None = None,
 ) -> tuple[bool, dict, EpisodeRecorder | None]:
     env.reset(cup_xy=cup_xy, cup_quat_xyzw=FIXED_CUP_QUAT_XYZW, settle_s=0.18)
-    expert.reset()
+    expert.reset(rng=rng)
     cup_init = env.get_cup_pose().tolist()
     recorder = EpisodeRecorder(fps=env.control_hz) if record else None
 
@@ -239,6 +258,17 @@ def main():
     parser.add_argument("--control_hz", type=float, default=25.0)
     parser.add_argument("--physics_only", action="store_true", help="Test expert success rate without 3DGS rendering")
     parser.add_argument("--start_index", type=int, default=0, help="Starting episode index when appending")
+    parser.add_argument(
+        "--pre_hang_jitter_m",
+        type=float,
+        default=0.0,
+        help="Random XYZ jitter (m) at pre_hang to collect corrective hook-insertion demos",
+    )
+    parser.add_argument(
+        "--crisp_release",
+        action="store_true",
+        help="Avoid long idle stalling in insert_hook before releasing gripper",
+    )
     args = parser.parse_args()
 
     t0 = time.time()
@@ -249,8 +279,16 @@ def main():
         control_hz=args.control_hz,
         enable_render=not args.physics_only,
     )
-    expert = HangCupExpert(env)
-    print(f"Env initialized in {time.time() - t0:.1f}s (render={not args.physics_only}, hz={args.control_hz})", flush=True)
+    expert = HangCupExpert(
+        env,
+        pre_hang_jitter_m=args.pre_hang_jitter_m,
+        crisp_release=args.crisp_release,
+    )
+    print(
+        f"Env initialized in {time.time() - t0:.1f}s (render={not args.physics_only}, "
+        f"hz={args.control_hz}, pre_hang_jitter_m={args.pre_hang_jitter_m})",
+        flush=True,
+    )
 
     rng = np.random.default_rng(args.seed)
     success_logs = []
@@ -262,7 +300,7 @@ def main():
             break
         cup_xy = sample_cup_xy(rng)
         ep_t0 = time.time()
-        ok, info, rec = collect_one_episode(env, expert, cup_xy, record=not args.physics_only)
+        ok, info, rec = collect_one_episode(env, expert, cup_xy, record=not args.physics_only, rng=rng)
         info["attempt"] = attempt
         info["elapsed_s"] = round(time.time() - ep_t0, 2)
 
@@ -305,7 +343,11 @@ def main():
         "successes": success_logs,
         "failures": failure_logs,
     }
-    (meta_dir / "dataset_meta.json").write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
+    meta_name = f"dataset_meta_batch_{args.start_index:05d}.json" if args.start_index > 0 else "dataset_meta.json"
+    summary["pre_hang_jitter_m"] = float(args.pre_hang_jitter_m)
+    summary["seed"] = int(args.seed)
+    summary["start_index"] = int(args.start_index)
+    (meta_dir / meta_name).write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
 
     if not args.physics_only and len(success_logs) > 0:
         val = validate_dataset_dir(args.out_dir)

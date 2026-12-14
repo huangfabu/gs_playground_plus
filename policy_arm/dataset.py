@@ -63,8 +63,11 @@ def save_split(
     return payload
 
 
-def load_episode_states_actions(jsonl_path: Path) -> tuple[np.ndarray, np.ndarray]:
-    """Read 8-D proprioceptive state (qpos[7] + gripper[1]) and 8-D action.
+def load_episode_states_actions(
+    jsonl_path: Path,
+    use_ee_pose: bool = False,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Read proprioceptive state (8-D qpos+gripper, or 15-D with FK ee_pose) and 8-D action.
 
     Privileged simulation fields such as `cup_pose` are intentionally ignored.
     """
@@ -83,7 +86,13 @@ def load_episode_states_actions(jsonl_path: Path) -> tuple[np.ndarray, np.ndarra
             act = [float(x) for x in row["action"]]
             if len(act) != 8:
                 raise ValueError(f"{jsonl_path}: expected 8-D action, got {len(act)}")
-            states.append(qpos + [grip])
+            st = qpos + [grip]
+            if use_ee_pose:
+                ee = [float(x) for x in row["ee_pose"]]
+                if len(ee) != 7:
+                    raise ValueError(f"{jsonl_path}: expected 7-D ee_pose, got {len(ee)}")
+                st = st + ee
+            states.append(st)
             actions.append(act)
 
     state_arr = np.asarray(states, dtype=np.float32)
@@ -118,13 +127,14 @@ def compute_norm_stats(
     data_dir: Path,
     train_episode_ids: list[str],
     std_floor: float = STD_MIN_FLOOR,
+    use_ee_pose: bool = False,
 ) -> dict[str, list[float]]:
     """Compute Z-score mean/std strictly on training episodes with std lower-bound."""
     data_dir = Path(data_dir)
     all_states: list[np.ndarray] = []
     all_actions: list[np.ndarray] = []
     for ep_id in train_episode_ids:
-        s, a = load_episode_states_actions(data_dir / f"{ep_id}.jsonl")
+        s, a = load_episode_states_actions(data_dir / f"{ep_id}.jsonl", use_ee_pose=use_ee_pose)
         all_states.append(s)
         all_actions.append(a)
 
@@ -142,6 +152,7 @@ def compute_norm_stats(
         "action_mean": a_mean.astype(np.float32).tolist(),
         "action_std": a_std.astype(np.float32).tolist(),
         "std_floor": float(std_floor),
+        "use_ee_pose": bool(use_ee_pose),
         "num_train_episodes": len(train_episode_ids),
         "num_train_steps": int(len(cat_s)),
     }
@@ -188,6 +199,37 @@ def preprocess_rgb_uint8(rgb_hwc: np.ndarray, augment: bool = False) -> torch.Te
     return (img - IMAGENET_MEAN) / IMAGENET_STD
 
 
+def decode_video_jpeg_bytes(video_path: Path, quality: int = 95) -> list[bytes]:
+    """Decode MP4 frames into compact in-memory JPEG byte buffers (~18x less RAM than raw uint8)."""
+    cap = cv2.VideoCapture(str(video_path))
+    if not cap.isOpened():
+        raise RuntimeError(f"Failed to open video: {video_path}")
+    enc_params = [int(cv2.IMWRITE_JPEG_QUALITY), int(quality)]
+    bufs: list[bytes] = []
+    try:
+        while True:
+            ok, bgr = cap.read()
+            if not ok:
+                break
+            ok_enc, enc = cv2.imencode(".jpg", bgr, enc_params)
+            if not ok_enc:
+                raise RuntimeError(f"Failed to JPEG-encode frame from {video_path}")
+            bufs.append(enc.tobytes())
+    finally:
+        cap.release()
+    if not bufs:
+        raise ValueError(f"No frames decoded from {video_path}")
+    return bufs
+
+
+def _decode_jpeg_to_rgb(jpeg_bytes: bytes) -> np.ndarray:
+    arr = np.frombuffer(jpeg_bytes, dtype=np.uint8)
+    bgr = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+    if bgr is None:
+        raise RuntimeError("Failed to decode in-memory JPEG frame")
+    return cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+
+
 class ArmACTDataset(Dataset):
     """Visuomotor ACT dataset reading aligned JSONL + dual-view MP4 episodes."""
 
@@ -201,6 +243,8 @@ class ArmACTDataset(Dataset):
         preload_videos: bool = True,
         max_video_cache: int = 8,
         return_uint8: bool = False,
+        use_ee_pose: bool = False,
+        jpeg_cache: bool | None = None,
     ):
         super().__init__()
         self.data_dir = Path(data_dir)
@@ -210,6 +254,9 @@ class ArmACTDataset(Dataset):
         self.preload_videos = bool(preload_videos)
         self.max_video_cache = max(1, int(max_video_cache))
         self.return_uint8 = bool(return_uint8)
+        self.use_ee_pose = bool(use_ee_pose)
+        # Automatically use compact in-memory JPEG cache for larger splits (>25 eps) to stay well within WSL RAM
+        self.jpeg_cache = (len(self.episode_ids) > 25) if jpeg_cache is None else bool(jpeg_cache)
 
         self.state_mean = np.asarray(norm_stats["state_mean"], dtype=np.float32)
         self.state_std = np.asarray(norm_stats["state_std"], dtype=np.float32)
@@ -222,8 +269,8 @@ class ArmACTDataset(Dataset):
         self.wrist_paths: list[Path] = []
         self.indices: list[tuple[int, int]] = []
 
-        self._preloaded_front: list[np.ndarray] | None = [] if self.preload_videos else None
-        self._preloaded_wrist: list[np.ndarray] | None = [] if self.preload_videos else None
+        self._preloaded_front: list | None = [] if self.preload_videos else None
+        self._preloaded_wrist: list | None = [] if self.preload_videos else None
         self._lru_cache: OrderedDict[int, tuple[np.ndarray, np.ndarray]] = OrderedDict()
 
         for ep_i, ep_id in enumerate(self.episode_ids):
@@ -233,7 +280,7 @@ class ArmACTDataset(Dataset):
             if not front_p.exists() or not wrist_p.exists():
                 raise FileNotFoundError(f"Missing video files for {ep_id} in {self.data_dir / 'videos'}")
 
-            s_arr, a_arr = load_episode_states_actions(jsonl_p)
+            s_arr, a_arr = load_episode_states_actions(jsonl_p, use_ee_pose=self.use_ee_pose)
             T = len(s_arr)
             self.states.append(s_arr)
             self.actions.append(a_arr)
@@ -241,8 +288,12 @@ class ArmACTDataset(Dataset):
             self.wrist_paths.append(wrist_p)
 
             if self.preload_videos:
-                f_vid = decode_video_rgb(front_p)
-                w_vid = decode_video_rgb(wrist_p)
+                if self.jpeg_cache:
+                    f_vid = decode_video_jpeg_bytes(front_p)
+                    w_vid = decode_video_jpeg_bytes(wrist_p)
+                else:
+                    f_vid = decode_video_rgb(front_p)
+                    w_vid = decode_video_rgb(wrist_p)
                 if len(f_vid) != T or len(w_vid) != T:
                     raise ValueError(
                         f"{ep_id}: frame mismatch jsonl={T}, front={len(f_vid)}, wrist={len(w_vid)}"
@@ -284,12 +335,15 @@ class ArmACTDataset(Dataset):
         a_ep = self.actions[ep_i]
         T = len(s_ep)
 
+        f_frame = _decode_jpeg_to_rgb(f_vid[t]) if (self.preload_videos and self.jpeg_cache) else f_vid[t]
+        w_frame = _decode_jpeg_to_rgb(w_vid[t]) if (self.preload_videos and self.jpeg_cache) else w_vid[t]
+
         if self.return_uint8:
-            front_t = torch.from_numpy(f_vid[t])
-            wrist_t = torch.from_numpy(w_vid[t])
+            front_t = torch.from_numpy(f_frame)
+            wrist_t = torch.from_numpy(w_frame)
         else:
-            front_t = preprocess_rgb_uint8(f_vid[t], augment=self.augment)
-            wrist_t = preprocess_rgb_uint8(w_vid[t], augment=self.augment)
+            front_t = preprocess_rgb_uint8(f_frame, augment=self.augment)
+            wrist_t = preprocess_rgb_uint8(w_frame, augment=self.augment)
 
         state_norm = (s_ep[t] - self.state_mean) / self.state_std
 

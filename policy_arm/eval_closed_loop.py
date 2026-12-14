@@ -118,7 +118,15 @@ def run_eval_episode(
     max_cup_h = 0.0
     min_dist_h1 = 999.0
     max_grip = 0.0
-    mode_tag = "TE" if runner.mode == "temporal_ensemble" else f"Chunk-{runner.replan_steps}"
+    mode_tag = (
+        f"AdaptChunk-{runner.replan_steps}"
+        if runner.mode == "adaptive_chunk"
+        else (
+            f"Hybrid-k{runner.ensemble_k}"
+            if runner.mode == "hybrid"
+            else ("TE" if runner.mode == "temporal_ensemble" else f"Chunk-{runner.replan_steps}")
+        )
+    )
 
     t0 = time.time()
     executed_steps = 0
@@ -134,7 +142,9 @@ def run_eval_episode(
         min_dist_h1 = min(min_dist_h1, dist_h1)
         max_grip = max(max_grip, float(state["gripper"]))
 
-        action = runner.act(obs["front"], obs["wrist"], state["qpos"], state["gripper"])
+        action = runner.act(
+            obs["front"], obs["wrist"], state["qpos"], state["gripper"], ee_pose=state["ee_pose"]
+        )
         env.step(action, slew_rate_q=3.5, slew_rate_grip=2.5, compliant_gripper=False)
         executed_steps = step_i + 1
 
@@ -203,9 +213,14 @@ def main() -> None:
     parser.add_argument("--episodes", type=int, default=20)
     parser.add_argument("--seed", type=int, default=100)
     parser.add_argument("--out_dir", type=str, default="eval_results/arm_lab_b0")
-    parser.add_argument("--mode", choices=["chunk", "temporal_ensemble"], default="chunk")
+    parser.add_argument(
+        "--mode",
+        choices=["chunk", "adaptive_chunk", "temporal_ensemble", "hybrid"],
+        default="chunk",
+    )
     parser.add_argument("--replan_steps", type=int, default=8)
     parser.add_argument("--ensemble_k", type=float, default=0.01)
+    parser.add_argument("--gripper_binarize", action="store_true")
     parser.add_argument("--max_steps", type=int, default=320)
     parser.add_argument("--width", type=int, default=320)
     parser.add_argument("--height", type=int, default=240)
@@ -231,6 +246,7 @@ def main() -> None:
         mode=args.mode,
         replan_steps=args.replan_steps,
         ensemble_k=args.ensemble_k,
+        gripper_binarize=args.gripper_binarize,
     )
     print(
         f"[eval_init] config={args.config} ckpt={args.ckpt} mode={args.mode} "

@@ -30,17 +30,26 @@ class ACTPolicyRunner:
         replan_steps: int = 8,
         ensemble_k: float = 0.01,
         use_amp: bool = True,
+        gripper_binarize: bool = False,
+        gripper_close_thresh: float = 0.50,
+        gripper_open_thresh: float = 0.30,
     ):
         self.ckpt_path = Path(ckpt_path)
         if not self.ckpt_path.exists():
             raise FileNotFoundError(f"Checkpoint not found: {self.ckpt_path}")
 
-        if mode not in {"chunk", "temporal_ensemble"}:
-            raise ValueError(f"Unsupported mode {mode!r}; expected 'chunk' or 'temporal_ensemble'")
+        if mode not in {"chunk", "adaptive_chunk", "temporal_ensemble", "hybrid"}:
+            raise ValueError(
+                f"Unsupported mode {mode!r}; expected 'chunk', 'adaptive_chunk', 'temporal_ensemble', or 'hybrid'"
+            )
 
         self.mode = mode
         self.replan_steps = max(1, int(replan_steps))
         self.ensemble_k = float(ensemble_k)
+        self.gripper_binarize = bool(gripper_binarize)
+        self.gripper_close_thresh = float(gripper_close_thresh)
+        self.gripper_open_thresh = float(gripper_open_thresh)
+        self._grip_latched = 0.0
 
         if device is None:
             self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -73,6 +82,7 @@ class ACTPolicyRunner:
         self.chunk_size = int(model_cfg["chunk_size"])
         self.state_dim = int(model_cfg["state_dim"])
         self.action_dim = int(model_cfg["action_dim"])
+        self.use_ee_pose = bool(ckpt.get("use_ee_pose", self.state_dim == 15))
         self.replan_steps = min(self.replan_steps, self.chunk_size)
 
         self.state_mean = np.asarray(norm_stats["state_mean"], dtype=np.float32)
@@ -93,6 +103,7 @@ class ACTPolicyRunner:
         self._step_idx = 0
         self._chunk_queue.clear()
         self._pred_history.clear()
+        self._grip_latched = 0.0
 
     def _preprocess_img(self, rgb_hwc: np.ndarray) -> torch.Tensor:
         arr = np.ascontiguousarray(rgb_hwc, dtype=np.uint8)
@@ -129,44 +140,83 @@ class ACTPolicyRunner:
         out[7] = float(np.clip(out[7], GRIPPER_MIN, GRIPPER_MAX))
         return out
 
+    def _postprocess_gripper(self, grip_val: float) -> float:
+        g = float(np.clip(grip_val, GRIPPER_MIN, GRIPPER_MAX))
+        if not self.gripper_binarize:
+            return g
+        if g >= self.gripper_close_thresh:
+            self._grip_latched = 0.80
+        elif g <= self.gripper_open_thresh:
+            self._grip_latched = 0.0
+        return self._grip_latched
+
     def act(
         self,
         front_rgb: np.ndarray,
         wrist_rgb: np.ndarray,
         qpos: np.ndarray,
         gripper: float,
+        ee_pose: np.ndarray | None = None,
     ) -> np.ndarray:
         """Compute one safe 8-D action [q0..q6, gripper] for the current control step."""
-        state_8d = np.r_[np.asarray(qpos, dtype=np.float32).reshape(7), np.float32(gripper)]
+        if self.use_ee_pose:
+            if ee_pose is None:
+                raise ValueError("This checkpoint requires 7-D ee_pose (state_dim=15), got None")
+            state_vec = np.r_[
+                np.asarray(qpos, dtype=np.float32).reshape(7),
+                np.float32(gripper),
+                np.asarray(ee_pose, dtype=np.float32).reshape(7),
+            ]
+        else:
+            state_vec = np.r_[np.asarray(qpos, dtype=np.float32).reshape(7), np.float32(gripper)]
         t = self._step_idx
 
-        if self.mode == "chunk":
+        if self.mode in {"chunk", "adaptive_chunk"}:
             if not self._chunk_queue:
-                chunk_phys = self._predict_chunk_phys(front_rgb, wrist_rgb, state_8d)
-                for i in range(self.replan_steps):
+                chunk_phys = self._predict_chunk_phys(front_rgb, wrist_rgb, state_vec)
+                exec_len = self.replan_steps
+                if self.mode == "adaptive_chunk" and self.replan_steps < self.chunk_size:
+                    # If gripper is closed, arm is nearly stationary over the next replan_steps,
+                    # and the tail of the predicted chunk explicitly schedules a release (< 0.25),
+                    # execute the full chunk so receding-horizon truncation never deadlocks release.
+                    q_cur = np.asarray(qpos, dtype=np.float64).reshape(7)
+                    near_disp = float(np.max(np.linalg.norm(chunk_phys[: self.replan_steps, :7] - q_cur[None, :], axis=-1)))
+                    tail_has_release = float(np.min(chunk_phys[self.replan_steps :, 7])) < 0.25
+                    if float(gripper) > 0.45 and near_disp < 0.06 and tail_has_release:
+                        exec_len = self.chunk_size
+                for i in range(exec_len):
                     self._chunk_queue.append(chunk_phys[i])
             raw_act = self._chunk_queue.popleft()
         else:
-            # Temporal Ensembling (Zhao et al., ACT): query every step, blend overlapping predictions
-            chunk_phys = self._predict_chunk_phys(front_rgb, wrist_rgb, state_8d)
+            # Temporal Ensembling (full TE or hybrid: TE on joints, instant prediction on gripper)
+            chunk_phys = self._predict_chunk_phys(front_rgb, wrist_rgb, state_vec)
             self._pred_history.append((t, chunk_phys))
-            # Drop expired chunks that no longer cover step t
             while self._pred_history and (self._pred_history[0][0] + self.chunk_size <= t):
                 self._pred_history.popleft()
 
-            # Ordered oldest -> newest; weight_i = exp(-k * i)
             preds = []
             for start_t, ch in self._pred_history:
                 offset = t - start_t
                 if 0 <= offset < len(ch):
                     preds.append(ch[offset])
-            preds_arr = np.stack(preds, axis=0)  # (M, 8)
-            weights = np.exp(-self.ensemble_k * np.arange(len(preds_arr), dtype=np.float64))
-            weights /= weights.sum()
-            raw_act = (weights[:, None] * preds_arr).sum(axis=0)
+            preds_arr = np.stack(preds, axis=0)  # (M, 8), oldest -> newest
+            if self.mode == "hybrid":
+                # Recency-weighted smoothing on joints (newest prediction has highest weight)
+                ages = np.arange(len(preds_arr) - 1, -1, -1, dtype=np.float64)
+                weights = np.exp(-self.ensemble_k * ages)
+                weights /= weights.sum()
+                raw_act = (weights[:, None] * preds_arr).sum(axis=0)
+                # Keep gripper reactive using the latest chunk's current-step prediction
+                raw_act[7] = float(chunk_phys[0, 7])
+            else:
+                weights = np.exp(-self.ensemble_k * np.arange(len(preds_arr), dtype=np.float64))
+                weights /= weights.sum()
+                raw_act = (weights[:, None] * preds_arr).sum(axis=0)
 
         self._step_idx += 1
-        return self._clamp_action(raw_act)
+        clamped = self._clamp_action(raw_act)
+        clamped[7] = self._postprocess_gripper(clamped[7])
+        return clamped
 
     @property
     def mean_infer_ms(self) -> float:
