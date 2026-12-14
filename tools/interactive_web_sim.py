@@ -3,7 +3,8 @@
 Supports two live-switchable embodied modes in the reconstructed 3DGS lab scene:
   - go2 : Unitree Go2 quadruped locomotion & navigation (with --save_data support)
   - arm : Franka Emika Panda + Robotiq 2F-85 manipulation (Cartesian IK teleop,
-          7-DOF joint/gripper sliders, and 16-episode cup-hanging trajectory replay)
+          7-DOF joint/gripper sliders, 16-episode trajectory replay, and live
+          closed-loop ACT visuomotor policy takeover with V1 / V4 switching)
 """
 from __future__ import annotations
 
@@ -20,12 +21,15 @@ import time
 from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parents[1]
-os.environ["PATH"] = str(ROOT / ".venv/bin") + os.pathsep + os.environ["PATH"]
+_cur_path = os.environ.get("PATH", "")
+for _bin_dir in ("/usr/local/cuda-12.8/bin", "/usr/local/cuda/bin", str(ROOT / ".venv/bin")):
+    if Path(_bin_dir).exists() and _bin_dir not in _cur_path.split(os.pathsep):
+        _cur_path = _bin_dir + os.pathsep + _cur_path
+os.environ["PATH"] = _cur_path
 os.environ.setdefault("XDG_CACHE_HOME", str(ROOT / ".runtime-cache"))
 os.environ.setdefault("MPLCONFIGDIR", str(ROOT / ".runtime-cache/matplotlib"))
 os.environ.setdefault("TORCH_EXTENSIONS_DIR", str(ROOT / ".runtime-cache/torch_extensions"))
 os.environ.setdefault("MAX_JOBS", "4")
-os.environ.setdefault("TORCH_CUDA_ARCH_LIST", "8.9")
 
 sys.path.insert(0, str(ROOT / "demo/navigation"))
 sys.path.insert(0, str(ROOT / "tools"))
@@ -34,6 +38,12 @@ import cv2
 import numpy as np
 from scipy.spatial.transform import Rotation
 import torch
+if "TORCH_CUDA_ARCH_LIST" not in os.environ:
+    if torch.cuda.is_available():
+        _cc_maj, _cc_min = torch.cuda.get_device_capability(0)
+        os.environ["TORCH_CUDA_ARCH_LIST"] = f"{_cc_maj}.{_cc_min}"
+    else:
+        os.environ["TORCH_CUDA_ARCH_LIST"] = "8.6"
 from motrixsim import SceneData, msd, step as mstep
 from gaussian_renderer import GSRendererMotrixSim
 from robot_locomotion import (
@@ -204,6 +214,69 @@ HTML_PAGE = """<!DOCTYPE html>
   button.accent-green { background: #15803d; border-color: #22c55e; }
   button.accent-green:hover { background: #166534; }
   button.accent-amber { background: #b45309; border-color: #f59e0b; }
+  button.accent-cyan { background: #0369a1; border-color: #38bdf8; font-weight: 600; }
+  button.accent-cyan:hover { background: #0284c7; }
+  button.accent-red { background: #b91c1c; border-color: #f87171; font-weight: 600; }
+  button.accent-red:hover { background: #991b1b; }
+  .policy-card {
+    background: rgba(15, 23, 42, 0.72);
+    border: 1px solid rgba(56, 189, 248, 0.35);
+    border-radius: 9px;
+    padding: 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .policy-card select { width: 100%; font-weight: 600; }
+  .policy-meta {
+    display: flex;
+    justify-content: space-between;
+    font-size: 11.5px;
+    font-family: ui-monospace, Consolas, monospace;
+    color: var(--muted);
+  }
+  .policy-progress {
+    font-size: 12px;
+    padding: 5px 8px;
+    border-radius: 6px;
+    background: #0f172a;
+    border: 1px solid var(--border);
+    color: var(--text);
+  }
+  .policy-progress.running { border-color: #38bdf8; color: #7dd3fc; }
+  .policy-progress.success { border-color: #22c55e; color: #86efac; }
+  .policy-progress.failed { border-color: #f87171; color: #fca5a5; }
+  .history-wrap {
+    margin-top: 2px;
+    max-height: 125px;
+    overflow-y: auto;
+    border-top: 1px solid var(--border);
+    padding-top: 6px;
+  }
+  .history-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    font-size: 11px;
+    color: var(--muted);
+    margin-bottom: 4px;
+  }
+  .history-head button {
+    padding: 2px 6px;
+    font-size: 11px;
+  }
+  .history-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 11px;
+    font-family: ui-monospace, Consolas, monospace;
+  }
+  .history-table td {
+    padding: 2px 3px;
+    border-bottom: 1px solid rgba(51, 65, 85, 0.5);
+  }
+  .history-ok { color: #4ade80; font-weight: 600; }
+  .history-fail { color: #f87171; font-weight: 600; }
   .pad {
     display: grid;
     grid-template-columns: repeat(3, 1fr);
@@ -307,6 +380,31 @@ HTML_PAGE = """<!DOCTYPE html>
         <button id="arm-m-wrist" onclick="setViewMode('wrist')">3 腕部相机</button>
       </div>
     </div>
+    <div class="policy-card">
+      <h3 style="margin-bottom:2px;">🤖 ACT 端到端策略接管（V1 / V4 对比）</h3>
+      <select id="sel-policy" onchange="selectPolicy(this.value)">
+        <option value="">正在检测 ACT 权重...</option>
+      </select>
+      <div class="btn-row">
+        <button id="btn-policy" class="accent-cyan" style="flex:1;" onclick="sendAction('toggle_policy')">▶ 启动 ACT 自动挂杯 (P)</button>
+      </div>
+      <div class="btn-row">
+        <button style="flex:1;" onclick="sendAction('random_cup_reset')">🎲 随机杯位</button>
+        <button style="flex:1;" onclick="sendAction('same_cup_reset')">🔁 同杯位重置</button>
+      </div>
+      <div class="policy-meta">
+        <span>杯位: <b id="st-cup-xy">--</b></span>
+        <span>推理: <b id="st-infer-ms">--</b></span>
+      </div>
+      <div id="policy-progress" class="policy-progress">待机 · 选好策略后一键启动</div>
+      <div id="policy-history-wrap" class="history-wrap" style="display:none;">
+        <div class="history-head">
+          <span>最近对比记录（同杯位可直观对比 V1 vs V4）</span>
+          <button onclick="sendAction('clear_policy_history')">清空</button>
+        </div>
+        <table class="history-table"><tbody id="policy-history-body"></tbody></table>
+      </div>
+    </div>
     <div>
       <h3>全景相机 360° 环视控制（围绕杯架旋转）</h3>
       <div class="pad">
@@ -348,9 +446,10 @@ HTML_PAGE = """<!DOCTYPE html>
       <div class="slider-list" id="joint-sliders"></div>
     </div>
     <div class="help">
+      <div><b>策略对比：</b>先点「🎲 随机杯位」→ 选 V1 启动 → 切换 V4 点「🔁 同杯位重置」→ 再按 <kbd>P</kbd> 启动，同初始杯位直观看差异</div>
       <div><b>末端操控：</b><kbd>W</kbd>/<kbd>S</kbd> 前后，<kbd>A</kbd>/<kbd>D</kbd> 左右，<kbd>Q</kbd>/<kbd>E</kbd> 升降，<kbd>Z</kbd>/<kbd>X</kbd> 旋转，<kbd>F</kbd> 抓/放杯子</div>
       <div><b>全景相机环视：</b><kbd>J</kbd>/<kbd>L</kbd>（或 <kbd>[</kbd>/<kbd>]</kbd>）左右 360° 旋转，<kbd>I</kbd>/<kbd>K</kbd> 拉近拉远，<kbd>U</kbd>/<kbd>O</kbd> 抬高/压低，<kbd>B</kbd> 复位</div>
-      <div style="margin-top:4px;color:#38bdf8;">提示：演示播放时按任意操控键或拖滑块，立即无缝接管为实时物理操控。</div>
+      <div style="margin-top:4px;color:#38bdf8;">提示：策略或演示运行中按任意操控键或拖滑块，立即无缝接管为实时物理操控。</div>
     </div>
   </aside>
 </main>
@@ -358,6 +457,8 @@ HTML_PAGE = """<!DOCTYPE html>
 let currentMode = "go2";
 let switching = false;
 let draggingSlider = false;
+let policyCatalogSig = "";
+let policyHistorySig = "";
 const held = new Set();
 const trackCodes = new Set([
   "KeyW","KeyS","KeyA","KeyD",
@@ -477,6 +578,12 @@ function selectEpisode(ep) {
   sendAction("select_episode", {episode: parseInt(ep, 10)});
 }
 
+function selectPolicy(pid) {
+  if (!pid) return;
+  document.getElementById("policy-progress").textContent = "正在加载所选 ACT 权重...";
+  sendAction("select_policy", {policy_id: pid});
+}
+
 function setViewMode(mode) {
   if (currentMode === "go2") {
     ["dual", "follow", "head"].forEach(m => {
@@ -501,6 +608,7 @@ window.addEventListener("keydown", e => {
   if (e.code === "KeyB") { sendAction("reset_camera"); return; }
   if (e.code === "KeyR" && currentMode === "go2") { sendAction("save_episode"); return; }
   if (e.code === "KeyF" && currentMode === "arm") { sendAction("toggle_gripper"); return; }
+  if (e.code === "KeyP" && currentMode === "arm") { sendAction("toggle_policy"); return; }
   if (trackCodes.has(e.code)) {
     e.preventDefault();
     if (!held.has(e.code)) {
@@ -548,6 +656,74 @@ setInterval(() => {
       document.getElementById("st-cmd").textContent = g > 0.4 ? `闭合 (${g.toFixed(2)})` : `张开 (${g.toFixed(2)})`;
       document.getElementById("btn-grip").textContent = g > 0.4 ? "F 松开夹爪" : "F 闭合抓取";
       document.getElementById("btn-replay").textContent = s.replay_playing ? "⏸ 暂停演示" : "▶ 播放挂杯演示";
+
+      // Update ACT policy selector, progress and V1/V4 comparison history
+      const policies = s.policies || [];
+      const sig = policies.map(p => p.id + ":" + p.label).join("|");
+      const selPol = document.getElementById("sel-policy");
+      const btnPol = document.getElementById("btn-policy");
+      if (sig !== policyCatalogSig) {
+        policyCatalogSig = sig;
+        selPol.innerHTML = "";
+        if (policies.length === 0) {
+          const opt = document.createElement("option");
+          opt.value = "";
+          opt.textContent = "未检测到 ACT 权重（checkpoints/arm_*/best.pt）";
+          selPol.appendChild(opt);
+        } else {
+          policies.forEach(p => {
+            const opt = document.createElement("option");
+            opt.value = p.id;
+            opt.textContent = p.label;
+            selPol.appendChild(opt);
+          });
+        }
+      }
+      if (s.policy_active_id && document.activeElement !== selPol) {
+        selPol.value = s.policy_active_id;
+      }
+      btnPol.disabled = policies.length === 0;
+      if (s.policy_running) {
+        btnPol.textContent = "⏹ 停止 ACT 接管 (P)";
+        btnPol.className = "accent-red";
+      } else {
+        btnPol.textContent = "▶ 启动 ACT 自动挂杯 (P)";
+        btnPol.className = "accent-cyan";
+      }
+      if (s.cup_xy && s.cup_xy.length === 2) {
+        document.getElementById("st-cup-xy").textContent = `(${s.cup_xy[0].toFixed(3)}, ${s.cup_xy[1] >= 0 ? "+" : ""}${s.cup_xy[1].toFixed(3)})`;
+      }
+      document.getElementById("st-infer-ms").textContent = s.policy_infer_ms > 0 ? `${s.policy_infer_ms.toFixed(1)} ms` : "--";
+
+      const prog = document.getElementById("policy-progress");
+      const pState = s.policy_state || "idle";
+      prog.className = "policy-progress" + (pState !== "idle" ? (" " + pState) : "");
+      if (pState === "running") {
+        const sec = (s.policy_step / 25.0).toFixed(1);
+        prog.textContent = `🤖 闭环执行中：第 ${s.policy_step}/${s.policy_max_steps} 步 (${sec}s)`;
+      } else if (pState === "success") {
+        prog.textContent = `✅ 挂杯成功（${s.policy_step} 步 / ${(s.policy_step / 25.0).toFixed(1)}s）`;
+      } else if (pState === "failed") {
+        prog.textContent = `❌ 本次未挂稳（${s.policy_step} 步），可切换策略同杯位复测`;
+      } else {
+        prog.textContent = policies.length > 0 ? "待机 · 点「启动 ACT」自动抓杯并挂钩" : "未找到权重文件";
+      }
+
+      const hist = s.policy_history || [];
+      const hSig = JSON.stringify(hist);
+      if (hSig !== policyHistorySig) {
+        policyHistorySig = hSig;
+        const wrap = document.getElementById("policy-history-wrap");
+        const tbody = document.getElementById("policy-history-body");
+        wrap.style.display = hist.length > 0 ? "block" : "none";
+        tbody.innerHTML = hist.map(h => {
+          const cls = h.success ? "history-ok" : "history-fail";
+          const icon = h.success ? "✅" : "❌";
+          const xy = `(${h.cup_xy[0].toFixed(2)},${h.cup_xy[1] >= 0 ? "+" : ""}${h.cup_xy[1].toFixed(2)})`;
+          return `<tr><td><b>${h.policy_id}</b></td><td>${xy}</td><td class="${cls}">${icon} ${h.reason_zh}</td><td>${h.steps}步</td></tr>`;
+        }).join("");
+      }
+
       if (!draggingSlider && s.joints && s.joints.length === 7) {
         for (let i = 0; i < 7; i++) {
           document.getElementById("sl-j" + i).value = s.joints[i];
@@ -982,6 +1158,15 @@ def main():
     parser.add_argument("--save_data", action="store_true")
     parser.add_argument("--save_dir", type=str, default=None)
     parser.add_argument("--prompt", type=str, default="Navigate the reconstructed scene")
+    parser.add_argument("--policy_ckpt", type=str, default=None, help="Optional ACT checkpoint (.pt) for Franka arm mode")
+    parser.add_argument(
+        "--policy_mode",
+        choices=["chunk", "adaptive_chunk", "temporal_ensemble", "hybrid"],
+        default="chunk",
+        help="ACT online inference mode",
+    )
+    parser.add_argument("--replan_steps", type=int, default=8, help="ACT chunk replan steps")
+    parser.add_argument("--ensemble_k", type=float, default=0.01, help="ACT temporal ensemble decay k")
     args = parser.parse_args()
 
     manager = EngineManager(args)
